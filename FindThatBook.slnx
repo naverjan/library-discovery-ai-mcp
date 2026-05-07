@@ -1,0 +1,7 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/FindThatBook.Core/FindThatBook.Core.csproj" />
+    <Project Path="src/FindThatBook.Infrastructure/FindThatBook.Infrastructure.csproj" />
+    <Project Path="src/FindThatBook.Server/FindThatBook.Server.csproj" />
+  </Folder>
+</Solution>
