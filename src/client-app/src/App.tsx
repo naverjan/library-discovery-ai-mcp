@@ -14,12 +14,16 @@ function App() {
   const [books, setBooks] = useState<Book[]>([]);
   const [loading, setLoading] = useState(false);
   const [progress, setProgress] = useState('');
+  const [error, setError] = useState<string | null>(null);
+  const [hasSearched, setHasSearched] = useState(false);
 
   const handleSearch = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!query) return;
 
     setLoading(true);
+    setError(null);
+    setHasSearched(true);
     setProgress('Connecting to library service...');
     setBooks([]);
     
@@ -28,9 +32,9 @@ function App() {
         setProgress(msg);
       });
       setBooks(results);
-    } catch (error) {
-      console.error("Search failed", error);
-      setProgress('Search failed. Please check your connection.');
+    } catch (err) {
+      console.error("Search failed", err);
+      setError('Search failed. Please check your connection or try again later.');
     } finally {
       setLoading(false);
     }
@@ -86,6 +90,14 @@ function App() {
               {progress}
             </div>
           )}
+          {error && (
+            <div className="px-6 py-3 mt-2 text-sm text-red-600 bg-red-50 rounded-xl font-medium flex items-center gap-2 border border-red-100">
+              <svg className="w-5 h-5 text-red-500" fill="none" stroke="currentColor" viewBox="0 0 24 24">
+                <path strokeLinecap="round" strokeLinejoin="round" strokeWidth="2" d="M12 8v4m0 4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
+              </svg>
+              {error}
+            </div>
+          )}
         </div>
 
         {/* Results Grid */}
@@ -139,7 +151,7 @@ function App() {
             ))}
           </div>
         ) : (
-          !loading && query && (
+          !loading && hasSearched && !error && (
             <div className="text-center py-20 bg-white rounded-3xl shadow-sm border border-dashed border-slate-200">
               <div className="text-slate-300 mb-4 flex justify-center">
                 <svg className="w-20 h-20" fill="none" stroke="currentColor" viewBox="0 0 24 24">

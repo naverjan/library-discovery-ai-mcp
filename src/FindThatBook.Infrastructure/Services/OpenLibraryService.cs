@@ -40,7 +40,17 @@ public class OpenLibraryService : ILibraryService
         var query = string.Join("&", queryParts);
         Console.WriteLine($"[OpenLibrary] Searching: {query}");
         
-        var response = await _httpClient.GetAsync($"/search.json?{query}&limit=15");
+        HttpResponseMessage response;
+        try
+        {
+            response = await _httpClient.GetAsync($"/search.json?{query}&limit=15");
+        }
+        catch (HttpRequestException ex)
+        {
+            Console.WriteLine($"[OpenLibrary] Network error: {ex.Message}");
+            return Enumerable.Empty<BookResult>();
+        }
+
         if (!response.IsSuccessStatusCode)
         {
             Console.WriteLine($"[OpenLibrary] Error: {response.StatusCode}");

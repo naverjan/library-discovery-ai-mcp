@@ -3,5 +3,6 @@
     <Project Path="src/FindThatBook.Core/FindThatBook.Core.csproj" />
     <Project Path="src/FindThatBook.Infrastructure/FindThatBook.Infrastructure.csproj" />
     <Project Path="src/FindThatBook.Server/FindThatBook.Server.csproj" />
+    <Project Path="src/FindThatBook.Tests/FindThatBook.Tests.csproj" />
   </Folder>
 </Solution>
