@@ -23,6 +23,50 @@ public class OpenLibraryService : ILibraryService
 
     public async Task<IEnumerable<BookResult>> SearchBooksAsync(SearchParameters parameters)
     {
+        var candidates = new ConcurrentBag<CandidateBook>();
+
+        // --- Regular search ---
+        var regularDocs = await FetchRegularSearchResults(parameters);
+        var topDocs = regularDocs.Take(7).ToList();
+        var regularTasks = topDocs.Select(doc => DeepFetchCandidate(doc, candidates));
+
+        // --- Author-only search via /authors/{key}/works.json ---
+        var authorWorksTasks = new List<Task>();
+        if (parameters.Title == null && parameters.Author != null)
+        {
+            authorWorksTasks.Add(FetchAuthorWorksAsync(parameters.Author, candidates));
+        }
+
+        await Task.WhenAll(regularTasks.Concat(authorWorksTasks));
+
+        var rankedResults = RankAndDeduplicate(candidates, parameters);
+        
+        return rankedResults.Take(5).Select(c => new BookResult
+        {
+            Title = c.Title,
+            Author = FormatAuthors(c),
+            FirstPublishYear = c.FirstPublishYear,
+            CoverUrl = c.CoverId != null ? $"https://covers.openlibrary.org/b/id/{c.CoverId}-M.jpg" : null,
+            OpenLibraryId = ExtractOpenLibraryId(c.WorkKey)
+        });
+    }
+
+    /// <summary>
+    /// Extracts the OpenLibrary work ID from a work key.
+    /// e.g. "/works/OL12345W" → "OL12345W"
+    /// </summary>
+    private string? ExtractOpenLibraryId(string? workKey)
+    {
+        if (string.IsNullOrEmpty(workKey)) return null;
+        var lastSlash = workKey.LastIndexOf('/');
+        return lastSlash >= 0 ? workKey[(lastSlash + 1)..] : workKey;
+    }
+
+    /// <summary>
+    /// Performs the standard /search.json query and returns the raw docs array.
+    /// </summary>
+    private async Task<List<JsonElement>> FetchRegularSearchResults(SearchParameters parameters)
+    {
         var titleSearch = parameters.Title != null ? Uri.EscapeDataString(parameters.Title) : "";
         var authorSearch = parameters.Author != null ? Uri.EscapeDataString(parameters.Author) : "";
         var qSearch = parameters.Keywords.Any() ? Uri.EscapeDataString(string.Join(" ", parameters.Keywords)) : "";
@@ -48,139 +92,247 @@ public class OpenLibraryService : ILibraryService
         catch (HttpRequestException ex)
         {
             Console.WriteLine($"[OpenLibrary] Network error: {ex.Message}");
-            return Enumerable.Empty<BookResult>();
+            return new List<JsonElement>();
         }
 
         if (!response.IsSuccessStatusCode)
         {
             Console.WriteLine($"[OpenLibrary] Error: {response.StatusCode}");
-            return Enumerable.Empty<BookResult>();
+            return new List<JsonElement>();
         }
 
         var content = await response.Content.ReadFromJsonAsync<JsonElement>();
         if (!content.TryGetProperty("docs", out var docs))
         {
-            return Enumerable.Empty<BookResult>();
+            return new List<JsonElement>();
         }
 
         var searchResults = docs.EnumerateArray().ToList();
         Console.WriteLine($"[OpenLibrary] Fetched top {searchResults.Count} results for deep processing.");
+        return searchResults;
+    }
 
-        var candidates = new ConcurrentBag<CandidateBook>();
-
-        // Parallel fetch for deep details
-        var tasks = searchResults.Select(async doc =>
+    /// <summary>
+    /// For author-only queries: resolve the author key via /search.json?author=X&amp;limit=1,
+    /// then fetch their works via /authors/{key}/works.json and deep-fetch each into the candidate pool.
+    /// </summary>
+    private async Task FetchAuthorWorksAsync(string authorName, ConcurrentBag<CandidateBook> candidates)
+    {
+        try
         {
-            try
+            var encodedAuthor = Uri.EscapeDataString(authorName);
+            Console.WriteLine($"[OpenLibrary] Author-only query: resolving author key for '{authorName}'...");
+
+            // Step 1: Resolve author key via search
+            var searchResponse = await _httpClient.GetAsync($"/search.json?author={encodedAuthor}&limit=1");
+            if (!searchResponse.IsSuccessStatusCode) return;
+
+            var searchContent = await searchResponse.Content.ReadFromJsonAsync<JsonElement>();
+            if (!searchContent.TryGetProperty("docs", out var docs)) return;
+
+            var firstDoc = docs.EnumerateArray().FirstOrDefault();
+            if (firstDoc.ValueKind == JsonValueKind.Undefined) return;
+
+            if (!firstDoc.TryGetProperty("author_key", out var authorKeys)) return;
+            var authorKey = authorKeys.EnumerateArray().FirstOrDefault().GetString();
+            if (string.IsNullOrEmpty(authorKey)) return;
+
+            Console.WriteLine($"[OpenLibrary] Resolved author key: /authors/{authorKey}");
+
+            // Step 2: Fetch works via /authors/{key}/works.json
+            var worksResponse = await _httpClient.GetAsync($"/authors/{authorKey}/works.json?limit=15");
+            if (!worksResponse.IsSuccessStatusCode) return;
+
+            var worksContent = await worksResponse.Content.ReadFromJsonAsync<JsonElement>();
+            if (!worksContent.TryGetProperty("entries", out var entries)) return;
+
+            Console.WriteLine($"[OpenLibrary] Fetched {entries.GetArrayLength()} works for author {authorKey}.");
+
+            // Step 3: Deep-fetch each work into candidates
+            var tasks = entries.EnumerateArray().Select(async entry =>
             {
-                var workKey = doc.TryGetProperty("key", out var k) ? k.GetString() : null;
-                if (string.IsNullOrEmpty(workKey)) return;
-
-                var firstPublishYear = doc.TryGetProperty("first_publish_year", out var y) ? y.GetInt32().ToString() : null;
-                var coverId = doc.TryGetProperty("cover_i", out var c) ? c.GetInt32().ToString() : null;
-                var title = doc.TryGetProperty("title", out var t) ? t.GetString() : "Unknown";
-
-                var authorNamesFromSearch = new List<string>();
-                if (doc.TryGetProperty("author_name", out var an))
+                try
                 {
-                    foreach (var name in an.EnumerateArray()) authorNamesFromSearch.Add(name.GetString() ?? "");
-                }
+                    var workKey = entry.TryGetProperty("key", out var k) ? k.GetString() : null;
+                    if (string.IsNullOrEmpty(workKey)) return;
 
-                var authorKeysFromSearch = new List<string>();
-                if (doc.TryGetProperty("author_key", out var ak))
-                {
-                    foreach (var key in ak.EnumerateArray()) authorKeysFromSearch.Add($"/authors/{key.GetString()}");
-                }
+                    var title = entry.TryGetProperty("title", out var t) ? t.GetString() : "Unknown";
 
-                // Deep fetch canonical work
-                var workResponse = await _httpClient.GetAsync($"{workKey}.json");
-                if (!workResponse.IsSuccessStatusCode) return;
-                var workContent = await workResponse.Content.ReadFromJsonAsync<JsonElement>();
-
-                var primaryAuthorKeys = new HashSet<string>();
-                if (workContent.TryGetProperty("authors", out var authorsArray))
-                {
-                    foreach (var authorEntry in authorsArray.EnumerateArray())
+                    // Get cover ID from covers array if available
+                    string? coverId = null;
+                    if (entry.TryGetProperty("covers", out var covers))
                     {
-                        if (authorEntry.TryGetProperty("author", out var authorObj) && authorObj.TryGetProperty("key", out var aKey))
+                        var firstCover = covers.EnumerateArray().FirstOrDefault();
+                        if (firstCover.ValueKind == JsonValueKind.Number)
                         {
-                            var akeyString = aKey.GetString();
-                            if (!string.IsNullOrEmpty(akeyString))
+                            coverId = firstCover.GetInt32().ToString();
+                        }
+                    }
+
+                    // Deep fetch the work for author details
+                    var workResponse = await _httpClient.GetAsync($"{workKey}.json");
+                    if (!workResponse.IsSuccessStatusCode) return;
+                    var workContent = await workResponse.Content.ReadFromJsonAsync<JsonElement>();
+
+                    var primaryAuthorKeys = new HashSet<string>();
+                    if (workContent.TryGetProperty("authors", out var authorsArray))
+                    {
+                        foreach (var authorEntry in authorsArray.EnumerateArray())
+                        {
+                            if (authorEntry.TryGetProperty("author", out var authorObj) && authorObj.TryGetProperty("key", out var aKey))
                             {
-                                primaryAuthorKeys.Add(akeyString);
+                                var akeyString = aKey.GetString();
+                                if (!string.IsNullOrEmpty(akeyString))
+                                {
+                                    primaryAuthorKeys.Add(akeyString);
+                                }
                             }
                         }
                     }
-                }
 
-                var primaryAuthors = new List<string>();
-                var contributors = new List<string>();
-
-                // Fetch actual author names
-                var allKeysToFetch = primaryAuthorKeys.Union(authorKeysFromSearch).Distinct();
-                var authorMap = new Dictionary<string, string>();
-
-                foreach (var fetchKey in allKeysToFetch)
-                {
-                    if (string.IsNullOrEmpty(fetchKey)) continue;
-                    var name = await GetAuthorNameAsync(fetchKey);
-                    if (!string.IsNullOrEmpty(name))
+                    var primaryAuthors = new List<string>();
+                    foreach (var pk in primaryAuthorKeys)
                     {
-                        authorMap[fetchKey] = name;
+                        var name = await GetAuthorNameAsync(pk);
+                        if (!string.IsNullOrEmpty(name))
+                        {
+                            primaryAuthors.Add(name);
+                        }
                     }
-                }
 
-                // Categorize
-                foreach (var pk in primaryAuthorKeys)
-                {
-                    if (authorMap.TryGetValue(pk, out var name))
+                    // Attempt to get first_publish_year from the work's first edition
+                    string? firstPublishYear = null;
+                    if (workContent.TryGetProperty("first_publish_date", out var fpd))
                     {
-                        primaryAuthors.Add(name);
+                        firstPublishYear = fpd.GetString();
                     }
-                }
 
-                foreach (var searchKey in authorKeysFromSearch)
-                {
-                    if (!primaryAuthorKeys.Contains(searchKey) && authorMap.TryGetValue(searchKey, out var name))
+                    candidates.Add(new CandidateBook
                     {
-                        contributors.Add(name);
-                    }
+                        WorkKey = workKey!,
+                        Title = title ?? "Unknown",
+                        PrimaryAuthors = primaryAuthors.Distinct().ToList(),
+                        Contributors = new List<string>(),
+                        FirstPublishYear = firstPublishYear,
+                        CoverId = coverId
+                    });
                 }
-
-                // If deep fetch failed to find authors, fallback to search.json authors as primary
-                if (!primaryAuthors.Any() && authorNamesFromSearch.Any())
+                catch (Exception ex)
                 {
-                    primaryAuthors.AddRange(authorNamesFromSearch);
-                    contributors.Clear();
+                    Console.WriteLine($"[OpenLibrary] Error deep-fetching author work: {ex.Message}");
                 }
+            });
 
-                candidates.Add(new CandidateBook
-                {
-                    WorkKey = workKey,
-                    Title = title ?? "Unknown",
-                    PrimaryAuthors = primaryAuthors.Distinct().ToList(),
-                    Contributors = contributors.Distinct().ToList(),
-                    FirstPublishYear = firstPublishYear,
-                    CoverId = coverId
-                });
-            }
-            catch (Exception ex)
-            {
-                Console.WriteLine($"[OpenLibrary] Error deep fetching doc: {ex.Message}");
-            }
-        });
-
-        await Task.WhenAll(tasks);
-
-        var rankedResults = RankAndDeduplicate(candidates, parameters);
-        
-        return rankedResults.Take(5).Select(c => new BookResult
+            await Task.WhenAll(tasks);
+        }
+        catch (Exception ex)
         {
-            Title = c.Title,
-            Author = FormatAuthors(c),
-            FirstPublishYear = c.FirstPublishYear,
-            CoverUrl = c.CoverId != null ? $"https://covers.openlibrary.org/b/id/{c.CoverId}-M.jpg" : null
-        });
+            Console.WriteLine($"[OpenLibrary] Error in author-only search: {ex.Message}");
+        }
+    }
+
+    /// <summary>
+    /// Deep-fetches a single search result doc into a CandidateBook and adds it to the pool.
+    /// </summary>
+    private async Task DeepFetchCandidate(JsonElement doc, ConcurrentBag<CandidateBook> candidates)
+    {
+        try
+        {
+            var workKey = doc.TryGetProperty("key", out var k) ? k.GetString() : null;
+            if (string.IsNullOrEmpty(workKey)) return;
+
+            var firstPublishYear = doc.TryGetProperty("first_publish_year", out var y) ? y.GetInt32().ToString() : null;
+            var coverId = doc.TryGetProperty("cover_i", out var c) ? c.GetInt32().ToString() : null;
+            var title = doc.TryGetProperty("title", out var t) ? t.GetString() : "Unknown";
+
+            var authorNamesFromSearch = new List<string>();
+            if (doc.TryGetProperty("author_name", out var an))
+            {
+                foreach (var name in an.EnumerateArray()) authorNamesFromSearch.Add(name.GetString() ?? "");
+            }
+
+            var authorKeysFromSearch = new List<string>();
+            if (doc.TryGetProperty("author_key", out var ak))
+            {
+                foreach (var key in ak.EnumerateArray()) authorKeysFromSearch.Add($"/authors/{key.GetString()}");
+            }
+
+            // Deep fetch canonical work
+            var workResponse = await _httpClient.GetAsync($"{workKey}.json");
+            if (!workResponse.IsSuccessStatusCode) return;
+            var workContent = await workResponse.Content.ReadFromJsonAsync<JsonElement>();
+
+            var primaryAuthorKeys = new HashSet<string>();
+            if (workContent.TryGetProperty("authors", out var authorsArray))
+            {
+                foreach (var authorEntry in authorsArray.EnumerateArray())
+                {
+                    if (authorEntry.TryGetProperty("author", out var authorObj) && authorObj.TryGetProperty("key", out var aKey))
+                    {
+                        var akeyString = aKey.GetString();
+                        if (!string.IsNullOrEmpty(akeyString))
+                        {
+                            primaryAuthorKeys.Add(akeyString);
+                        }
+                    }
+                }
+            }
+
+            var primaryAuthors = new List<string>();
+            var contributors = new List<string>();
+
+            // Fetch actual author names
+            var allKeysToFetch = primaryAuthorKeys.Union(authorKeysFromSearch).Distinct();
+            var authorMap = new Dictionary<string, string>();
+
+            foreach (var fetchKey in allKeysToFetch)
+            {
+                if (string.IsNullOrEmpty(fetchKey)) continue;
+                var name = await GetAuthorNameAsync(fetchKey);
+                if (!string.IsNullOrEmpty(name))
+                {
+                    authorMap[fetchKey] = name;
+                }
+            }
+
+            // Categorize
+            foreach (var pk in primaryAuthorKeys)
+            {
+                if (authorMap.TryGetValue(pk, out var name))
+                {
+                    primaryAuthors.Add(name);
+                }
+            }
+
+            foreach (var searchKey in authorKeysFromSearch)
+            {
+                if (!primaryAuthorKeys.Contains(searchKey) && authorMap.TryGetValue(searchKey, out var name))
+                {
+                    contributors.Add(name);
+                }
+            }
+
+            // If deep fetch failed to find authors, fallback to search.json authors as primary
+            if (!primaryAuthors.Any() && authorNamesFromSearch.Any())
+            {
+                primaryAuthors.AddRange(authorNamesFromSearch);
+                contributors.Clear();
+            }
+
+            candidates.Add(new CandidateBook
+            {
+                WorkKey = workKey,
+                Title = title ?? "Unknown",
+                PrimaryAuthors = primaryAuthors.Distinct().ToList(),
+                Contributors = contributors.Distinct().ToList(),
+                FirstPublishYear = firstPublishYear,
+                CoverId = coverId
+            });
+        }
+        catch (Exception ex)
+        {
+            Console.WriteLine($"[OpenLibrary] Error deep fetching doc: {ex.Message}");
+        }
     }
 
     private async Task<string?> GetAuthorNameAsync(string authorKey)

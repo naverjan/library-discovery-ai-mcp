@@ -7,6 +7,7 @@ public class BookResult
     public string? FirstPublishYear { get; set; }
     public string? CoverUrl { get; set; }
     public string? Explanation { get; set; }
+    public string? OpenLibraryId { get; set; }
 }
 
 public class SearchParameters

@@ -1,87 +1,61 @@
-using System.Text.Json;
+using System.ComponentModel;
 using FindThatBook.Core.Interfaces;
 using FindThatBook.Core.Models;
+using ModelContextProtocol.Server;
 
 namespace FindThatBook.Server.Mcp.Tools;
 
-public class SearchLibraryTool : IMcpTool
+[McpServerToolType]
+public class SearchLibraryTool
 {
-    private readonly IGeminiService _geminiService;
+    private readonly IAiService _aiService;
     private readonly ILibraryService _libraryService;
 
-    public SearchLibraryTool(IGeminiService geminiService, ILibraryService libraryService)
+    public SearchLibraryTool(IAiService aiService, ILibraryService libraryService)
     {
-        _geminiService = geminiService;
+        _aiService = aiService;
         _libraryService = libraryService;
     }
 
-    public string Name => "search_library";
-    public string Description => "Search for books using a messy query. Uses AI to normalize the query and explain why results match.";
-
-    public object ParametersSchema => new
+    [McpServerTool(Name = "search_library"), Description("Search for books using a messy query. Uses AI to normalize the query and explain why results match.")]
+    public async Task<IEnumerable<BookResult>> SearchLibrary(
+        [Description("The raw, messy search string from the user.")] string messyQuery)
     {
-        type = "object",
-        properties = new
-        {
-            messyQuery = new
-            {
-                type = "string",
-                description = "The raw, messy search string from the user."
-            }
-        },
-        required = new[] { "messyQuery" }
-    };
-
-    public async Task<object> ExecuteAsync(IDictionary<string, object> arguments, Func<string, Task> onProgress)
-    {
-        // Check for both camelCase and snake_case to be robust
-        string? messyQuery = null;
-        
-        foreach (var key in new[] { "messyQuery", "messy_query" })
-        {
-            if (arguments.TryGetValue(key, out var val))
-            {
-                if (val is string s) messyQuery = s;
-                else if (val is JsonElement je && je.ValueKind == JsonValueKind.String) messyQuery = je.GetString();
-                
-                if (messyQuery != null) break;
-            }
-        }
-
-        if (string.IsNullOrEmpty(messyQuery))
-        {
-            throw new ArgumentException("messyQuery is required and must be a string.");
-        }
-
         // Phase 1: AI Normalization
-        await onProgress("Analyzing your query with AI...");
-        var parameters = await _geminiService.ExtractSearchParametersAsync(messyQuery);
+        Console.WriteLine("[SearchLibraryTool] Analyzing query with AI...");
+        var parameters = await _aiService.ExtractSearchParametersAsync(messyQuery);
 
         // Phase 2: Open Library Search
-        await onProgress($"Searching the library for '{parameters.Title ?? messyQuery}'...");
+        Console.WriteLine($"[SearchLibraryTool] Searching library for '{parameters.Title ?? messyQuery}'...");
         var books = (await _libraryService.SearchBooksAsync(parameters)).ToList();
 
         if (!books.Any())
         {
-            await onProgress("No matches found in the library.");
+            Console.WriteLine("[SearchLibraryTool] No matches found.");
             return books;
         }
 
-        // Phase 3: AI Explanation - Parallelized to avoid timeouts
-        await onProgress($"Found {books.Count} matches. Generating AI explanations...");
+        // Phase 3: AI Re-Ranking — correct semantic mismatches from field-based ranking
+        Console.WriteLine("[SearchLibraryTool] Re-ranking results with AI...");
+        books = await _aiService.ReRankBooksAsync(messyQuery, books);
+
+        // Phase 4: AI Explanation — Parallelized to avoid timeouts
+        Console.WriteLine($"[SearchLibraryTool] Found {books.Count} matches. Generating AI explanations...");
         var tasks = books.Select(async book =>
         {
-            try 
+            try
             {
-                book.Explanation = await _geminiService.GenerateExplanationAsync(messyQuery, book);
+                book.Explanation = await _aiService.GenerateExplanationAsync(messyQuery, book);
             }
-            catch 
+            catch
             {
                 book.Explanation = "Unable to generate AI explanation at this time.";
             }
             return book;
         });
 
-        return await Task.WhenAll(tasks);
+        var results = await Task.WhenAll(tasks);
+        Console.WriteLine("[SearchLibraryTool] Done.");
+        return results;
     }
 }

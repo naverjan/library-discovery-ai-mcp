@@ -1,9 +1,11 @@
 using Moq;
 using Moq.Protected;
 using FluentAssertions;
+using FindThatBook.Core.Interfaces;
 using FindThatBook.Core.Models;
 using FindThatBook.Infrastructure.Services;
 using Microsoft.Extensions.Configuration;
+using Microsoft.Extensions.Options;
 using System.Net;
 using System.Text.Json;
 
@@ -12,12 +14,16 @@ namespace FindThatBook.Tests.Infrastructure;
 public class GeminiServiceTests
 {
     private readonly Mock<IConfiguration> _configMock;
+    private readonly Mock<IClaudeService> _claudeMock;
+    private readonly IOptions<LlmSettings> _llmOptions;
     private readonly string _testApiKey = "test-api-key";
 
     public GeminiServiceTests()
     {
         _configMock = new Mock<IConfiguration>();
         _configMock.Setup(c => c["Gemini:ApiKey"]).Returns(_testApiKey);
+        _claudeMock = new Mock<IClaudeService>();
+        _llmOptions = Options.Create(new LlmSettings());
     }
 
     [Fact]
@@ -55,7 +61,7 @@ public class GeminiServiceTests
             });
 
         var httpClient = new HttpClient(handlerMock.Object);
-        var service = new GeminiService(httpClient, _configMock.Object);
+        var service = new GeminiService(httpClient, _configMock.Object, _claudeMock.Object, _llmOptions);
 
         // Act
         var result = await service.ExtractSearchParametersAsync("that hotel book by king");
@@ -102,7 +108,7 @@ public class GeminiServiceTests
             });
 
         var httpClient = new HttpClient(handlerMock.Object);
-        var service = new GeminiService(httpClient, _configMock.Object);
+        var service = new GeminiService(httpClient, _configMock.Object, _claudeMock.Object, _llmOptions);
         var messyQuery = "something weird";
 
         // Act
@@ -125,7 +131,7 @@ public class GeminiServiceTests
         var httpClient = new HttpClient();
 
         // Act & Assert
-        var action = () => new GeminiService(httpClient, emptyConfigMock.Object);
+        var action = () => new GeminiService(httpClient, emptyConfigMock.Object, _claudeMock.Object, _llmOptions);
         action.Should().Throw<ArgumentNullException>().WithParameterName("Gemini:ApiKey");
     }
 }
